@@ -3,14 +3,82 @@ const P = require('pino');
 const fs = require('fs');
 const { exec } = require('child_process');
 const path = require('path');
+const config = require('./config');
 
-const PREFIX = '.';
-const BOT_NAME = 'Aiell Bot';
-
-const MENU_IMAGE = path.join(__dirname, 'assets', 'menu.jpg');
-const WELCOME_IMAGE = path.join(__dirname, 'assets', 'welcome.jpg');
+const PREFIX = config.prefix;
+const BOT_NAME = config.botName;
+const MENU_IMAGE = path.join(__dirname, config.menuImage);
+const WELCOME_IMAGE = path.join(__dirname, config.welcomeImage);
 
 let sock;
+
+async function sendError(from, cmd) {
+    try {
+        await sock.sendMessage(from, { text: config.errorText(cmd) });
+    } catch (e) {}
+}
+
+function runFFmpeg(cmd) {
+    return new Promise((resolve, reject) => {
+        exec(cmd, (err) => {
+            if (err) reject(err);
+            else resolve();
+        });
+    });
+}
+
+function getMediaInfo(msg, quoted) {
+    const target = quoted || msg.message;
+    if (!target) return null;
+
+    if (target.imageMessage) {
+        return { type: 'image', mime: target.imageMessage.mimetype };
+    }
+    if (target.videoMessage) {
+        return { type: 'video', mime: target.videoMessage.mimetype };
+    }
+    return null;
+}
+
+async function downloadMedia(msg, quoted, from) {
+    if (quoted) {
+        const ctx = msg.message.extendedTextMessage.contextInfo;
+        return await downloadMediaMessage(
+            {
+                key: {
+                    remoteJid: from,
+                    id: ctx.stanzaId,
+                    participant: ctx.participant
+                },
+                message: quoted
+            },
+            'buffer',
+            {},
+            {
+                logger: P({ level: 'silent' }),
+                reuploadRequest: sock.updateMediaMessage
+            }
+        );
+    }
+    return await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        {
+            logger: P({ level: 'silent' }),
+            reuploadRequest: sock.updateMediaMessage
+        }
+    );
+}
+
+function escapeDrawtext(text) {
+    return text
+        .replace(/\\/g, '\\\\')
+        .replace(/:/g, '\\:')
+        .replace(/'/g, "\\'")
+        .replace(/%/g, '\\%')
+        .replace(/\n/g, '\\n');
+}
 
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
@@ -19,10 +87,17 @@ async function startBot() {
     sock = makeWASocket({
         version,
         logger: P({ level: 'silent' }),
-        printQRInTerminal: true,
+        printQRInTerminal: false,
         auth: state,
         browser: [BOT_NAME, 'Chrome', '1.0']
     });
+
+    if (!sock.authState.creds.registered) {
+        const phoneNumber = config.ownerNumber;
+        const pairingCode = await sock.requestPairingCode(phoneNumber, config.customPairingCode);
+        console.log('Pairing code untuk ' + phoneNumber + ': ' + pairingCode);
+        console.log('Masukkan kode ini di WhatsApp: Perangkat Tertaut > Tautkan dengan nomor telepon');
+    }
 
     sock.ev.on('creds.update', saveCreds);
 
@@ -30,39 +105,34 @@ async function startBot() {
         const { connection, lastDisconnect } = update;
         if (connection === 'close') {
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            if (shouldReconnect) startBot();
+            if (shouldReconnect && config.reconnect) startBot();
         } else if (connection === 'open') {
             console.log(BOT_NAME + ' terkoneksi');
         }
     });
 
     sock.ev.on('group-participants.update', async (update) => {
+        if (!config.welcome.enabled) return;
         const { id, participants, action } = update;
         if (action !== 'add') return;
 
         for (const participant of participants) {
             const num = participant.split('@')[0];
-            const caption = 'Welcome @' + num;
+            const caption = config.welcome.text.replace('{number}', num);
 
             try {
-                const welcomeImage = fs.existsSync(WELCOME_IMAGE) ? WELCOME_IMAGE : MENU_IMAGE;
-                if (fs.existsSync(welcomeImage)) {
+                const img = fs.existsSync(WELCOME_IMAGE) ? WELCOME_IMAGE : MENU_IMAGE;
+                if (fs.existsSync(img)) {
                     await sock.sendMessage(id, {
-                        image: fs.readFileSync(welcomeImage),
+                        image: fs.readFileSync(img),
                         caption: caption,
                         mentions: [participant]
                     });
                 } else {
-                    await sock.sendMessage(id, {
-                        text: caption,
-                        mentions: [participant]
-                    });
+                    await sock.sendMessage(id, { text: caption, mentions: [participant] });
                 }
             } catch (e) {
-                await sock.sendMessage(id, {
-                    text: caption,
-                    mentions: [participant]
-                });
+                await sendError(id, 'welcome');
             }
         }
     });
@@ -75,171 +145,169 @@ async function startBot() {
         const from = msg.key.remoteJid;
         const text = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
 
-        const quoted = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
-        const quotedMime = quoted?.imageMessage?.mimetype || quoted?.videoMessage?.mimetype;
-        const directMime = msg.message.imageMessage?.mimetype || msg.message.videoMessage?.mimetype;
-        const hasMedia = !!quotedMime || !!directMime;
+        if (!text.startsWith(PREFIX)) return;
 
-        if (text.startsWith(PREFIX)) {
-            const cmd = text.slice(1).trim().split(' ')[0].toLowerCase();
+        const fullCmd = text.slice(1).trim();
+        const cmd = fullCmd.split(' ')[0].toLowerCase();
 
-            if (cmd === 'menu') {
-                const menuText = '-- Menu Aiell Bot --\n' +
-                    '- .sticker / .s\n' +
-                    '- .gif\n' +
-                    '- .rvo [reply foto sekali lihat nanti di convert sama akun yang punya bot]\n' +
-                    '      \u24D2 Copyright By Aiell Bot \u00A9\n' +
-                    '>  [Fitur nya baru sedikit soal nya masih ngumpulin API]';
-
-                try {
-                    if (fs.existsSync(MENU_IMAGE)) {
-                        await sock.sendMessage(from, {
-                            image: fs.readFileSync(MENU_IMAGE),
-                            caption: menuText
-                        });
-                    } else {
-                        await sock.sendMessage(from, { text: menuText });
-                    }
-                } catch (e) {
-                    await sock.sendMessage(from, { text: menuText });
-                }
-                return;
-            }
-
-            if (cmd === 's' || cmd === 'sticker') {
-                if (!hasMedia) {
-                    await sock.sendMessage(from, { text: 'kirim atau reply foto/video dulu' });
-                    return;
-                }
-
-                try {
-                    const buffer = await downloadMediaMessage(
-                        quoted ? {
-                            key: {
-                                remoteJid: from,
-                                id: msg.message.extendedTextMessage.contextInfo.stanzaId,
-                                participant: msg.message.extendedTextMessage.contextInfo.participant
-                            },
-                            message: quoted
-                        } : msg,
-                        'buffer',
-                        {},
-                        {
-                            logger: P({ level: 'silent' }),
-                            reuploadRequest: sock.updateMediaMessage
-                        }
-                    );
-
-                    const isVideo = !!(quoted?.videoMessage || msg.message.videoMessage);
-                    const inputPath = path.join(__dirname, 'tmp_' + Date.now() + (isVideo ? '.mp4' : '.jpg'));
-                    const outputPath = path.join(__dirname, 'sticker_' + Date.now() + '.webp');
-
-                    fs.writeFileSync(inputPath, buffer);
-
-                    const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=white" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -b:v 512k "${outputPath}"`;
-
-                    await new Promise((resolve, reject) => {
-                        exec(cmdConvert, (err) => {
-                            if (err) reject(err);
-                            else resolve();
-                        });
+        if (cmd === 'menu') {
+            try {
+                if (fs.existsSync(MENU_IMAGE)) {
+                    await sock.sendMessage(from, {
+                        image: fs.readFileSync(MENU_IMAGE),
+                        caption: config.menuText
                     });
-
-                    const stickerBuffer = fs.readFileSync(outputPath);
-                    await sock.sendMessage(from, { sticker: stickerBuffer });
-
-                    fs.unlinkSync(inputPath);
-                    fs.unlinkSync(outputPath);
-                } catch (e) {
-                    await sock.sendMessage(from, { text: 'gagal bikin sticker' });
+                } else {
+                    await sock.sendMessage(from, { text: config.menuText });
                 }
+            } catch (e) {
+                await sendError(from, 'menu');
+            }
+            return;
+        }
+
+        const ctx = msg.message.extendedTextMessage?.contextInfo;
+        const quoted = ctx?.quotedMessage;
+
+        const mediaInfo = getMediaInfo(msg, quoted);
+
+        if (cmd === 's' || cmd === 'sticker') {
+            if (!mediaInfo) {
+                await sendError(from, cmd);
+                return;
+            }
+            try {
+                const buffer = await downloadMedia(msg, quoted, from);
+                const isVideo = mediaInfo.type === 'video';
+                const inputPath = path.join(__dirname, 'tmp_' + Date.now() + (isVideo ? '.mp4' : '.jpg'));
+                const outputPath = path.join(__dirname, 'sticker_' + Date.now() + '.webp');
+
+                fs.writeFileSync(inputPath, buffer);
+
+                const s = config.sticker.size;
+                const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "scale=${s}:${s}:force_original_aspect_ratio=decrease,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=white" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -b:v 512k "${outputPath}"`;
+
+                await runFFmpeg(cmdConvert);
+
+                const stickerBuffer = fs.readFileSync(outputPath);
+                await sock.sendMessage(from, { sticker: stickerBuffer });
+
+                if (config.autoDeleteTemp) {
+                    try { fs.unlinkSync(inputPath); } catch (e) {}
+                    try { fs.unlinkSync(outputPath); } catch (e) {}
+                }
+            } catch (e) {
+                await sendError(from, cmd);
+            }
+            return;
+        }
+
+        if (cmd === 'gif') {
+            if (!mediaInfo) {
+                await sendError(from, cmd);
+                return;
+            }
+            try {
+                const buffer = await downloadMedia(msg, quoted, from);
+                const inputPath = path.join(__dirname, 'tmp_' + Date.now() + '.mp4');
+                const outputPath = path.join(__dirname, 'gif_' + Date.now() + '.gif');
+
+                fs.writeFileSync(inputPath, buffer);
+
+                const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "fps=${config.gif.fps},scale=${config.gif.width}:-1:flags=lanczos" -loop 0 "${outputPath}"`;
+
+                await runFFmpeg(cmdConvert);
+
+                const gifBuffer = fs.readFileSync(outputPath);
+                await sock.sendMessage(from, { video: gifBuffer, gifPlayback: true });
+
+                if (config.autoDeleteTemp) {
+                    try { fs.unlinkSync(inputPath); } catch (e) {}
+                    try { fs.unlinkSync(outputPath); } catch (e) {}
+                }
+            } catch (e) {
+                await sendError(from, cmd);
+            }
+            return;
+        }
+
+        if (cmd === 'rvo') {
+            if (!mediaInfo) {
+                await sendError(from, cmd);
+                return;
+            }
+            try {
+                const buffer = await downloadMedia(msg, quoted, from);
+                if (mediaInfo.type === 'video') {
+                    await sock.sendMessage(from, { video: buffer });
+                } else {
+                    await sock.sendMessage(from, { image: buffer });
+                }
+            } catch (e) {
+                await sendError(from, cmd);
+            }
+            return;
+        }
+
+        if (cmd === 'smeme') {
+            if (!mediaInfo || mediaInfo.type !== 'image') {
+                await sendError(from, cmd);
                 return;
             }
 
-            if (cmd === 'gif') {
-                if (!hasMedia) {
-                    await sock.sendMessage(from, { text: 'kirim atau reply video dulu' });
-                    return;
-                }
-
-                try {
-                    const buffer = await downloadMediaMessage(
-                        quoted ? {
-                            key: {
-                                remoteJid: from,
-                                id: msg.message.extendedTextMessage.contextInfo.stanzaId,
-                                participant: msg.message.extendedTextMessage.contextInfo.participant
-                            },
-                            message: quoted
-                        } : msg,
-                        'buffer',
-                        {},
-                        {
-                            logger: P({ level: 'silent' }),
-                            reuploadRequest: sock.updateMediaMessage
-                        }
-                    );
-
-                    const inputPath = path.join(__dirname, 'tmp_' + Date.now() + '.mp4');
-                    const outputPath = path.join(__dirname, 'gif_' + Date.now() + '.gif');
-
-                    fs.writeFileSync(inputPath, buffer);
-
-                    const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "fps=15,scale=480:-1:flags=lanczos" -loop 0 "${outputPath}"`;
-
-                    await new Promise((resolve, reject) => {
-                        exec(cmdConvert, (err) => {
-                            if (err) reject(err);
-                            else resolve();
-                        });
-                    });
-
-                    const gifBuffer = fs.readFileSync(outputPath);
-                    await sock.sendMessage(from, { video: gifBuffer, gifPlayback: true });
-
-                    fs.unlinkSync(inputPath);
-                    fs.unlinkSync(outputPath);
-                } catch (e) {
-                    await sock.sendMessage(from, { text: 'gagal bikin gif' });
-                }
+            let memeText = fullCmd.slice(cmd.length).trim();
+            if (!memeText) {
+                await sendError(from, cmd);
                 return;
             }
 
-            if (cmd === 'rvo') {
-                if (!hasMedia) {
-                    await sock.sendMessage(from, { text: 'reply foto sekali lihat dulu' });
-                    return;
-                }
+            memeText = memeText.replace(/\\n/g, '\n');
 
-                try {
-                    const buffer = await downloadMediaMessage(
-                        quoted ? {
-                            key: {
-                                remoteJid: from,
-                                id: msg.message.extendedTextMessage.contextInfo.stanzaId,
-                                participant: msg.message.extendedTextMessage.contextInfo.participant
-                            },
-                            message: quoted
-                        } : msg,
-                        'buffer',
-                        {},
-                        {
-                            logger: P({ level: 'silent' }),
-                            reuploadRequest: sock.updateMediaMessage
-                        }
-                    );
+            try {
+                const buffer = await downloadMedia(msg, quoted, from);
+                const inputPath = path.join(__dirname, 'tmp_' + Date.now() + '.jpg');
+                const outputPath = path.join(__dirname, 'meme_' + Date.now() + '.jpg');
 
-                    const isVideo = !!(quoted?.videoMessage || msg.message.videoMessage);
-                    if (isVideo) {
-                        await sock.sendMessage(from, { video: buffer, caption: 'ini video nya' });
-                    } else {
-                        await sock.sendMessage(from, { image: buffer, caption: 'ini foto nya' });
+                fs.writeFileSync(inputPath, buffer);
+
+                const tmpText = path.join(__dirname, 'text_' + Date.now() + '.txt');
+                fs.writeFileSync(tmpText, memeText, 'utf8');
+
+                const fontSizes = [42, 38, 34, 30, 26, 22, 18];
+                let success = false;
+
+                for (const fsPx of fontSizes) {
+                    const borderW = Math.max(3, Math.round(fsPx / 14));
+                    const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "drawtext=fontfile='C\\:/Windows/Fonts/impact.ttf':textfile='${tmpText.replace(/\\/g, '/')}':fontcolor=white:fontsize=${fsPx}:borderw=${borderW}:bordercolor=black:x=(w-text_w)/2:y=h-text_h-15:line_spacing=4" "${outputPath}"`;
+
+                    try {
+                        await runFFmpeg(cmdConvert);
+                        success = true;
+                        break;
+                    } catch (e) {
+                        success = false;
                     }
-                } catch (e) {
-                    await sock.sendMessage(from, { text: 'gagal convert' });
                 }
-                return;
+
+                try { fs.unlinkSync(tmpText); } catch (e) {}
+
+                if (!success) {
+                    await sendError(from, cmd);
+                    try { fs.unlinkSync(inputPath); } catch (e) {}
+                    return;
+                }
+
+                const memeBuffer = fs.readFileSync(outputPath);
+                await sock.sendMessage(from, { image: memeBuffer });
+
+                if (config.autoDeleteTemp) {
+                    try { fs.unlinkSync(inputPath); } catch (e) {}
+                    try { fs.unlinkSync(outputPath); } catch (e) {}
+                }
+            } catch (e) {
+                await sendError(from, cmd);
             }
+            return;
         }
     });
 }
