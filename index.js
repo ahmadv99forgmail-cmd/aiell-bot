@@ -1,4 +1,4 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, downloadMediaMessage } = require('@whiskeysockets/baileys');
 const P = require('pino');
 const fs = require('fs');
 const { exec } = require('child_process');
@@ -14,6 +14,7 @@ const MENU_IMAGE = path.join(__dirname, config.menuImage);
 const WELCOME_IMAGE = path.join(__dirname, config.welcomeImage);
 
 let sock;
+let pairingRequested = false;
 
 function askNumber() {
     return new Promise((resolve) => {
@@ -94,33 +95,48 @@ function logChat(isGroup, from, sender, text) {
 
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
-    const { version } = await fetchLatestBaileysVersion();
+    const { version } = await fetchLatestWaWebVersion();
 
     sock = makeWASocket({
         version,
         logger: P({ level: 'silent' }),
         printQRInTerminal: false,
         auth: state,
-        browser: [BOT_NAME, 'Chrome', '1.0']
+        browser: ['Ubuntu', 'Chrome', '20.0.04']
     });
-
-    if (!sock.authState.creds.registered) {
-        const phoneNumber = await askNumber();
-        const pairingCode = await sock.requestPairingCode(phoneNumber);
-        console.log('Pairing Code: ' + pairingCode);
-        console.log('Masukkan kode ini di WhatsApp: Perangkat Tertaut > Tautkan dengan nomor telepon');
-    }
 
     sock.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('connection.update', (update) => {
+    sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect } = update;
-        if (connection === 'close') {
-            const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            if (shouldReconnect && config.reconnect) startBot();
-        } else if (connection === 'open') {
+
+        if (connection === 'connecting') {
+            if (!sock.authState.creds.registered && !pairingRequested) {
+                pairingRequested = true;
+                try {
+                    const phoneNumber = await askNumber();
+                    const pairingCode = await sock.requestPairingCode(phoneNumber);
+                    console.log('Pairing Code: ' + pairingCode);
+                    console.log('Masukkan kode ini di WhatsApp: Perangkat Tertaut > Tautkan dengan nomor telepon');
+                } catch (e) {
+                    pairingRequested = false;
+                }
+            }
+        }
+
+        if (connection === 'open') {
+            pairingRequested = false;
             process.stdout.write('\x1Bc');
             console.log(BOT_NAME + ' terkoneksi');
+        }
+
+        if (connection === 'close') {
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+            pairingRequested = false;
+            if (shouldReconnect && config.reconnect) {
+                setTimeout(() => startBot(), 3000);
+            }
         }
     });
 
