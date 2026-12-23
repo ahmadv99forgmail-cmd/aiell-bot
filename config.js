@@ -1,7 +1,6 @@
 module.exports = {
     botName: 'Aiell Bot',
     prefix: '.',
-    customPairingCode: 'AIELLBOT',
 
     menuImage: 'assets/menu.jpg',
     welcomeImage: 'assets/welcome.jpg',
@@ -26,7 +25,7 @@ module.exports = {
     },
 
     smeme: {
-        fontFile: 'C:/Windows/Fonts/impact.ttf',
+        fontFile: '/system/fonts/Roboto-Bold.ttf',
         fontColor: 'white',
         borderColor: 'black',
         borderWidth: 3,
