@@ -3,7 +3,10 @@ const P = require('pino');
 const fs = require('fs');
 const { exec } = require('child_process');
 const path = require('path');
+const readline = require('readline');
 const config = require('./config');
+
+process.stdout.write('\x1Bc');
 
 const PREFIX = config.prefix;
 const BOT_NAME = config.botName;
@@ -11,6 +14,19 @@ const MENU_IMAGE = path.join(__dirname, config.menuImage);
 const WELCOME_IMAGE = path.join(__dirname, config.welcomeImage);
 
 let sock;
+
+function askNumber() {
+    return new Promise((resolve) => {
+        const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout
+        });
+        rl.question('Nomor Whatsapp Untuk Di Pairing: ', (answer) => {
+            rl.close();
+            resolve(answer.trim());
+        });
+    });
+}
 
 async function sendError(from, cmd) {
     try {
@@ -71,13 +87,9 @@ async function downloadMedia(msg, quoted, from) {
     );
 }
 
-function escapeDrawtext(text) {
-    return text
-        .replace(/\\/g, '\\\\')
-        .replace(/:/g, '\\:')
-        .replace(/'/g, "\\'")
-        .replace(/%/g, '\\%')
-        .replace(/\n/g, '\\n');
+function logChat(isGroup, from, sender, text) {
+    const type = isGroup ? 'GRUP' : 'CHAT';
+    console.log('[' + type + '] ' + from + ' | ' + sender + ' | ' + text);
 }
 
 async function startBot() {
@@ -93,9 +105,9 @@ async function startBot() {
     });
 
     if (!sock.authState.creds.registered) {
-        const phoneNumber = config.ownerNumber;
+        const phoneNumber = await askNumber();
         const pairingCode = await sock.requestPairingCode(phoneNumber, config.customPairingCode);
-        console.log('Pairing code untuk ' + phoneNumber + ': ' + pairingCode);
+        console.log('Pairing Code: ' + pairingCode);
         console.log('Masukkan kode ini di WhatsApp: Perangkat Tertaut > Tautkan dengan nomor telepon');
     }
 
@@ -107,6 +119,7 @@ async function startBot() {
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
             if (shouldReconnect && config.reconnect) startBot();
         } else if (connection === 'open') {
+            process.stdout.write('\x1Bc');
             console.log(BOT_NAME + ' terkoneksi');
         }
     });
@@ -143,9 +156,19 @@ async function startBot() {
         if (msg.key.fromMe) return;
 
         const from = msg.key.remoteJid;
+        const isGroup = from.endsWith('@g.us');
+        const sender = msg.key.participant || msg.key.remoteJid;
         const text = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
 
-        if (!text.startsWith(PREFIX)) return;
+        if (!text) return;
+
+        const usePrefix = text.startsWith(PREFIX);
+
+        if (isGroup || usePrefix) {
+            logChat(isGroup, from, sender, text);
+        }
+
+        if (!usePrefix) return;
 
         const fullCmd = text.slice(1).trim();
         const cmd = fullCmd.split(' ')[0].toLowerCase();
@@ -273,12 +296,12 @@ async function startBot() {
                 const tmpText = path.join(__dirname, 'text_' + Date.now() + '.txt');
                 fs.writeFileSync(tmpText, memeText, 'utf8');
 
-                const fontSizes = [42, 38, 34, 30, 26, 22, 18];
+                const fontFile = config.smeme.fontFile.replace(/\\/g, '/').replace(/:/g, '\\:');
                 let success = false;
 
-                for (const fsPx of fontSizes) {
-                    const borderW = Math.max(3, Math.round(fsPx / 14));
-                    const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "drawtext=fontfile='C\\:/Windows/Fonts/impact.ttf':textfile='${tmpText.replace(/\\/g, '/')}':fontcolor=white:fontsize=${fsPx}:borderw=${borderW}:bordercolor=black:x=(w-text_w)/2:y=h-text_h-15:line_spacing=4" "${outputPath}"`;
+                for (const fsPx of config.smeme.fontSizeSteps) {
+                    const borderW = Math.max(config.smeme.borderWidth, Math.round(fsPx / 14));
+                    const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "drawtext=fontfile='${fontFile}':textfile='${tmpText.replace(/\\/g, '/')}':fontcolor=${config.smeme.fontColor}:fontsize=${fsPx}:borderw=${borderW}:bordercolor=${config.smeme.borderColor}:x=(w-text_w)/2:y=h-text_h-${config.smeme.marginBottom}:line_spacing=${config.smeme.lineSpacing}" "${outputPath}"`;
 
                     try {
                         await runFFmpeg(cmdConvert);
