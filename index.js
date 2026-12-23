@@ -106,7 +106,7 @@ async function startBot() {
 
     if (!sock.authState.creds.registered) {
         const phoneNumber = await askNumber();
-        const pairingCode = await sock.requestPairingCode(phoneNumber, config.customPairingCode);
+        const pairingCode = await sock.requestPairingCode(phoneNumber);
         console.log('Pairing Code: ' + pairingCode);
         console.log('Masukkan kode ini di WhatsApp: Perangkat Tertaut > Tautkan dengan nomor telepon');
     }
