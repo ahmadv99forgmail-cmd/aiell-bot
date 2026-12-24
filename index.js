@@ -12,9 +12,25 @@ const PREFIX = config.prefix;
 const BOT_NAME = config.botName;
 const MENU_IMAGE = path.join(__dirname, config.menuImage);
 const WELCOME_IMAGE = path.join(__dirname, config.welcomeImage);
+const AUTH_DIR = path.join(__dirname, 'auth_info_baileys');
 
 let sock;
 let pairingRequested = false;
+
+process.on('unhandledRejection', (err) => {
+    console.error('UNHANDLED:', err);
+});
+process.on('uncaughtException', (err) => {
+    console.error('UNCAUGHT:', err);
+});
+
+function cleanAuth() {
+    try {
+        if (fs.existsSync(AUTH_DIR)) {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        }
+    } catch (e) {}
+}
 
 function askNumber() {
     return new Promise((resolve) => {
@@ -37,9 +53,12 @@ async function sendError(from, cmd) {
 
 function runFFmpeg(cmd) {
     return new Promise((resolve, reject) => {
-        exec(cmd, (err) => {
-            if (err) reject(err);
-            else resolve();
+        exec(cmd, (err, stdout, stderr) => {
+            if (err) {
+                reject(new Error(stderr || err.message));
+            } else {
+                resolve();
+            }
         });
     });
 }
@@ -58,17 +77,28 @@ function getMediaInfo(msg, quoted) {
 }
 
 async function downloadMedia(msg, quoted, from) {
-    if (quoted) {
-        const ctx = msg.message.extendedTextMessage.contextInfo;
-        return await downloadMediaMessage(
-            {
-                key: {
-                    remoteJid: from,
-                    id: ctx.stanzaId,
-                    participant: ctx.participant
+    try {
+        if (quoted) {
+            const ctx = msg.message.extendedTextMessage.contextInfo;
+            return await downloadMediaMessage(
+                {
+                    key: {
+                        remoteJid: from,
+                        id: ctx.stanzaId,
+                        participant: ctx.participant
+                    },
+                    message: quoted
                 },
-                message: quoted
-            },
+                'buffer',
+                {},
+                {
+                    logger: P({ level: 'silent' }),
+                    reuploadRequest: sock.updateMediaMessage
+                }
+            );
+        }
+        return await downloadMediaMessage(
+            msg,
             'buffer',
             {},
             {
@@ -76,16 +106,10 @@ async function downloadMedia(msg, quoted, from) {
                 reuploadRequest: sock.updateMediaMessage
             }
         );
+    } catch (e) {
+        console.error('DOWNLOAD ERROR:', e.message || e);
+        throw e;
     }
-    return await downloadMediaMessage(
-        msg,
-        'buffer',
-        {},
-        {
-            logger: P({ level: 'silent' }),
-            reuploadRequest: sock.updateMediaMessage
-        }
-    );
 }
 
 function logChat(isGroup, from, sender, text) {
@@ -94,7 +118,7 @@ function logChat(isGroup, from, sender, text) {
 }
 
 async function startBot() {
-    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const { version } = await fetchLatestWaWebVersion();
 
     sock = makeWASocket({
@@ -136,6 +160,8 @@ async function startBot() {
             pairingRequested = false;
             if (shouldReconnect && config.reconnect) {
                 setTimeout(() => startBot(), 3000);
+            } else {
+                cleanAuth();
             }
         }
     });
@@ -167,20 +193,28 @@ async function startBot() {
     });
 
     sock.ev.on('messages.upsert', async (m) => {
+        if (m.type !== 'notify') return;
+
         const msg = m.messages[0];
         if (!msg.message) return;
-        if (msg.key.fromMe) return;
 
         const from = msg.key.remoteJid;
         const isGroup = from.endsWith('@g.us');
         const sender = msg.key.participant || msg.key.remoteJid;
-        const text = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+        const isSelf = !!msg.key.fromMe;
+
+        const text =
+            msg.message.conversation ||
+            msg.message.extendedTextMessage?.text ||
+            msg.message.imageMessage?.caption ||
+            msg.message.videoMessage?.caption ||
+            '';
 
         if (!text) return;
 
         const usePrefix = text.startsWith(PREFIX);
 
-        if (isGroup || usePrefix) {
+        if (!isSelf && (isGroup || usePrefix)) {
             logChat(isGroup, from, sender, text);
         }
 
@@ -215,18 +249,27 @@ async function startBot() {
                 await sendError(from, cmd);
                 return;
             }
+
+            const isVideo = mediaInfo.type === 'video';
+            const inputPath = path.join(__dirname, 'tmp_' + Date.now() + (isVideo ? '.mp4' : '.jpg'));
+            const outputPath = path.join(__dirname, 'sticker_' + Date.now() + '.webp');
+
             try {
                 const buffer = await downloadMedia(msg, quoted, from);
-                const isVideo = mediaInfo.type === 'video';
-                const inputPath = path.join(__dirname, 'tmp_' + Date.now() + (isVideo ? '.mp4' : '.jpg'));
-                const outputPath = path.join(__dirname, 'sticker_' + Date.now() + '.webp');
+                if (!buffer || buffer.length < 100) throw new Error('buffer kosong');
 
                 fs.writeFileSync(inputPath, buffer);
 
                 const s = config.sticker.size;
-                const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "scale=${s}:${s}:force_original_aspect_ratio=decrease,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=white" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -b:v 512k "${outputPath}"`;
+                const filter = isVideo
+                    ? `scale=${s}:${s}:force_original_aspect_ratio=decrease,fps=15,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
+                    : `scale=${s}:${s}:force_original_aspect_ratio=decrease,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+
+                const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "${filter}" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -b:v 512k "${outputPath}"`;
 
                 await runFFmpeg(cmdConvert);
+
+                if (!fs.existsSync(outputPath)) throw new Error('output tidak ada');
 
                 const stickerBuffer = fs.readFileSync(outputPath);
                 await sock.sendMessage(from, { sticker: stickerBuffer });
@@ -236,6 +279,9 @@ async function startBot() {
                     try { fs.unlinkSync(outputPath); } catch (e) {}
                 }
             } catch (e) {
+                console.error('STICKER ERROR:', e.message || e);
+                try { if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath); } catch (_) {}
+                try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
                 await sendError(from, cmd);
             }
             return;
@@ -246,16 +292,21 @@ async function startBot() {
                 await sendError(from, cmd);
                 return;
             }
+
+            const inputPath = path.join(__dirname, 'tmp_' + Date.now() + '.mp4');
+            const outputPath = path.join(__dirname, 'gif_' + Date.now() + '.gif');
+
             try {
                 const buffer = await downloadMedia(msg, quoted, from);
-                const inputPath = path.join(__dirname, 'tmp_' + Date.now() + '.mp4');
-                const outputPath = path.join(__dirname, 'gif_' + Date.now() + '.gif');
+                if (!buffer || buffer.length < 100) throw new Error('buffer kosong');
 
                 fs.writeFileSync(inputPath, buffer);
 
                 const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "fps=${config.gif.fps},scale=${config.gif.width}:-1:flags=lanczos" -loop 0 "${outputPath}"`;
 
                 await runFFmpeg(cmdConvert);
+
+                if (!fs.existsSync(outputPath)) throw new Error('output tidak ada');
 
                 const gifBuffer = fs.readFileSync(outputPath);
                 await sock.sendMessage(from, { video: gifBuffer, gifPlayback: true });
@@ -265,6 +316,9 @@ async function startBot() {
                     try { fs.unlinkSync(outputPath); } catch (e) {}
                 }
             } catch (e) {
+                console.error('GIF ERROR:', e.message || e);
+                try { if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath); } catch (_) {}
+                try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
                 await sendError(from, cmd);
             }
             return;
@@ -277,12 +331,15 @@ async function startBot() {
             }
             try {
                 const buffer = await downloadMedia(msg, quoted, from);
+                if (!buffer || buffer.length < 100) throw new Error('buffer kosong');
+
                 if (mediaInfo.type === 'video') {
                     await sock.sendMessage(from, { video: buffer });
                 } else {
                     await sock.sendMessage(from, { image: buffer });
                 }
             } catch (e) {
+                console.error('RVO ERROR:', e.message || e);
                 await sendError(from, cmd);
             }
             return;
@@ -302,14 +359,15 @@ async function startBot() {
 
             memeText = memeText.replace(/\\n/g, '\n');
 
+            const inputPath = path.join(__dirname, 'tmp_' + Date.now() + '.jpg');
+            const outputPath = path.join(__dirname, 'meme_' + Date.now() + '.jpg');
+            const tmpText = path.join(__dirname, 'text_' + Date.now() + '.txt');
+
             try {
                 const buffer = await downloadMedia(msg, quoted, from);
-                const inputPath = path.join(__dirname, 'tmp_' + Date.now() + '.jpg');
-                const outputPath = path.join(__dirname, 'meme_' + Date.now() + '.jpg');
+                if (!buffer || buffer.length < 100) throw new Error('buffer kosong');
 
                 fs.writeFileSync(inputPath, buffer);
-
-                const tmpText = path.join(__dirname, 'text_' + Date.now() + '.txt');
                 fs.writeFileSync(tmpText, memeText, 'utf8');
 
                 const fontFile = config.smeme.fontFile.replace(/\\/g, '/').replace(/:/g, '\\:');
@@ -344,6 +402,10 @@ async function startBot() {
                     try { fs.unlinkSync(outputPath); } catch (e) {}
                 }
             } catch (e) {
+                console.error('SMEME ERROR:', e.message || e);
+                try { if (fs.existsSync(tmpText)) fs.unlinkSync(tmpText); } catch (_) {}
+                try { if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath); } catch (_) {}
+                try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
                 await sendError(from, cmd);
             }
             return;
@@ -351,4 +413,7 @@ async function startBot() {
     });
 }
 
-startBot().catch(() => process.exit(1));
+startBot().catch((err) => {
+    console.error('ERROR START:', err);
+    cleanAuth();
+});
