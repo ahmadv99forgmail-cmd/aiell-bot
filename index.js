@@ -16,6 +16,8 @@ const AUTH_DIR = path.join(__dirname, 'auth_info_baileys');
 
 let sock;
 let pairingRequested = false;
+let botActive = false;
+let botStarting = false;
 
 process.on('unhandledRejection', (err) => {
     console.error('UNHANDLED:', err);
@@ -23,6 +25,46 @@ process.on('unhandledRejection', (err) => {
 process.on('uncaughtException', (err) => {
     console.error('UNCAUGHT:', err);
 });
+
+if (process.stdin.isTTY) {
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.setEncoding('utf8');
+
+    process.stdin.on('data', async (key) => {
+        if (key === '\x18') {
+            await turnOffBot();
+        } else if (key === '\x10') {
+            await turnOnBot();
+        } else if (key === '\x03') {
+            process.exit(0);
+        }
+    });
+}
+
+async function turnOffBot() {
+    if (!botActive && !sock) {
+        return;
+    }
+
+    botActive = false;
+    pairingRequested = false;
+
+    try {
+        if (sock) {
+            try { sock.end(new Error('bot off')); } catch (e) {}
+            sock = null;
+        }
+    } catch (e) {}
+
+    cleanAuth();
+    console.log('Bot dimatikan (Ctrl+X). Tekan Ctrl+P untuk menyalakan lagi.');
+}
+
+async function turnOnBot() {
+    if (botActive || botStarting) return;
+    await startBot();
+}
 
 function cleanAuth() {
     try {
@@ -47,6 +89,7 @@ function askNumber() {
 
 async function sendError(from, cmd) {
     try {
+        if (!sock) return;
         await sock.sendMessage(from, { text: config.errorText(cmd) });
     } catch (e) {}
 }
@@ -65,6 +108,7 @@ function runFFmpeg(cmd) {
 
 async function getProfilePicBuffer(jid) {
     try {
+        if (!sock) return null;
         const url = await sock.profilePictureUrl(jid, 'image');
         if (!url) return null;
         const res = await fetch(url);
@@ -227,6 +271,27 @@ function logChat(isGroup, from, sender, text) {
 }
 
 async function startBot() {
+    if (botStarting || botActive) return;
+    botStarting = true;
+
+    const authExists = fs.existsSync(AUTH_DIR);
+    let needClean = false;
+
+    if (authExists) {
+        try {
+            const credsPath = path.join(AUTH_DIR, 'creds.json');
+            if (!fs.existsSync(credsPath)) needClean = true;
+            else {
+                const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+                if (!credsData.registered) needClean = true;
+            }
+        } catch (e) {
+            needClean = true;
+        }
+    }
+
+    if (needClean) cleanAuth();
+
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const { version } = await fetchLatestWaWebVersion();
 
@@ -259,6 +324,8 @@ async function startBot() {
 
         if (connection === 'open') {
             pairingRequested = false;
+            botActive = true;
+            botStarting = false;
             process.stdout.write('\x1Bc');
             console.log(BOT_NAME + ' terkoneksi');
         }
@@ -267,6 +334,15 @@ async function startBot() {
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
             pairingRequested = false;
+            botActive = false;
+            botStarting = false;
+
+            if (statusCode === DisconnectReason.loggedOut) {
+                cleanAuth();
+                console.log('Session logout, auth dihapus. Jalankan ulang untuk pairing.');
+                return;
+            }
+
             if (shouldReconnect && config.reconnect) {
                 setTimeout(() => startBot(), 3000);
             } else {
