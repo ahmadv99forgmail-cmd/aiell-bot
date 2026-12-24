@@ -223,21 +223,22 @@ async function startBot() {
         const fullCmd = text.slice(1).trim();
         const cmd = fullCmd.split(' ')[0].toLowerCase();
 
-       if (cmd === 'menu') {
-    try {
-        if (fs.existsSync(MENU_IMAGE)) {
-            await sock.sendMessage(from, {
-                image: fs.readFileSync(MENU_IMAGE),
-                caption: config.menuText
-            });
-        } else {
-            await sock.sendMessage(from, { text: config.menuText });
+        if (cmd === 'menu') {
+            try {
+                if (fs.existsSync(MENU_IMAGE)) {
+                    await sock.sendMessage(from, {
+                        image: fs.readFileSync(MENU_IMAGE),
+                        caption: config.menuText
+                    });
+                } else {
+                    await sock.sendMessage(from, { text: config.menuText });
+                }
+            } catch (e) {
+                await sendError(from, 'menu');
+            }
+            return;
         }
-    } catch (e) {
-        await sendError(from, 'menu');
-    }
-    return;
-}
+
         const ctx = msg.message.extendedTextMessage?.contextInfo;
         const quoted = ctx?.quotedMessage;
 
