@@ -63,17 +63,62 @@ function runFFmpeg(cmd) {
     });
 }
 
-function getMediaInfo(msg, quoted) {
-    const target = quoted || msg.message;
-    if (!target) return null;
+async function getProfilePicBuffer(participant) {
+    try {
+        const url = await sock.profilePictureUrl(participant, 'image');
+        if (!url) return null;
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const arrayBuffer = await res.arrayBuffer();
+        return Buffer.from(arrayBuffer);
+    } catch (e) {
+        return null;
+    }
+}
 
-    if (target.imageMessage) {
-        return { type: 'image', mime: target.imageMessage.mimetype };
+async function makeWelcomeImage(participant, ppBuffer) {
+    const basePath = fs.existsSync(WELCOME_IMAGE) ? WELCOME_IMAGE : MENU_IMAGE;
+    if (!fs.existsSync(basePath)) return null;
+
+    const outPath = path.join(__dirname, 'welcome_out_' + Date.now() + '.jpg');
+    const baseBuffer = fs.readFileSync(basePath);
+
+    const props = await new Promise((resolve, reject) => {
+        const cmd = `ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "${basePath}"`;
+        exec(cmd, (err, stdout) => {
+            if (err) reject(err);
+            else {
+                const parts = stdout.trim().split('x');
+                resolve({ width: parseInt(parts[0]), height: parseInt(parts[1]) });
+            }
+        });
+    });
+
+    if (!ppBuffer) {
+        fs.writeFileSync(outPath, baseBuffer);
+        return outPath;
     }
-    if (target.videoMessage) {
-        return { type: 'video', mime: target.videoMessage.mimetype };
-    }
-    return null;
+
+    const ppPath = path.join(__dirname, 'pp_' + Date.now() + '.jpg');
+    fs.writeFileSync(ppPath, ppBuffer);
+
+    const w = props.width;
+    const h = props.height;
+
+    const circleSize = Math.round(w * 0.22);
+    const cx = Math.round(w * 0.115);
+    const cy = Math.round(h * 0.32);
+
+    const x = cx - Math.round(circleSize / 2);
+    const y = cy - Math.round(circleSize / 2);
+
+    const cmdConvert = `ffmpeg -y -i "${basePath}" -i "${ppPath}" -filter_complex "[1:v]scale=${circleSize}:${circleSize}:force_original_aspect_ratio=increase,crop=${circleSize}:${circleSize},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(hypot(X-${circleSize/2},Y-${circleSize/2}),${circleSize/2}),255,0)'[pp];[0:v][pp]overlay=${x}:${y}" -frames:v 1 "${outPath}"`;
+
+    await runFFmpeg(cmdConvert);
+
+    try { fs.unlinkSync(ppPath); } catch (e) {}
+
+    return outPath;
 }
 
 async function downloadMedia(msg, quoted, from) {
@@ -176,13 +221,18 @@ async function startBot() {
             const caption = config.welcome.text.replace('{number}', num);
 
             try {
-                const img = fs.existsSync(WELCOME_IMAGE) ? WELCOME_IMAGE : MENU_IMAGE;
-                if (fs.existsSync(img)) {
+                const ppBuffer = await getProfilePicBuffer(participant);
+                const welcomePath = await makeWelcomeImage(participant, ppBuffer);
+
+                if (welcomePath && fs.existsSync(welcomePath)) {
                     await sock.sendMessage(id, {
-                        image: fs.readFileSync(img),
+                        image: fs.readFileSync(welcomePath),
                         caption: caption,
                         mentions: [participant]
                     });
+                    if (config.autoDeleteTemp) {
+                        try { fs.unlinkSync(welcomePath); } catch (e) {}
+                    }
                 } else {
                     await sock.sendMessage(id, { text: caption, mentions: [participant] });
                 }
@@ -242,14 +292,19 @@ async function startBot() {
         const ctx = msg.message.extendedTextMessage?.contextInfo;
         const quoted = ctx?.quotedMessage;
 
-        const mediaInfo = getMediaInfo(msg, quoted);
+        const mediaInfo = (() => {
+            const target = quoted || msg.message;
+            if (!target) return null;
+            if (target.imageMessage) return { type: 'image', mime: target.imageMessage.mimetype };
+            if (target.videoMessage) return { type: 'video', mime: target.videoMessage.mimetype };
+            return null;
+        })();
 
         if (cmd === 's' || cmd === 'sticker') {
             if (!mediaInfo) {
                 await sendError(from, cmd);
                 return;
             }
-
             const isVideo = mediaInfo.type === 'video';
             const inputPath = path.join(__dirname, 'tmp_' + Date.now() + (isVideo ? '.mp4' : '.jpg'));
             const outputPath = path.join(__dirname, 'sticker_' + Date.now() + '.webp');
@@ -257,7 +312,6 @@ async function startBot() {
             try {
                 const buffer = await downloadMedia(msg, quoted, from);
                 if (!buffer || buffer.length < 100) throw new Error('buffer kosong');
-
                 fs.writeFileSync(inputPath, buffer);
 
                 const s = config.sticker.size;
@@ -266,9 +320,7 @@ async function startBot() {
                     : `scale=${s}:${s}:force_original_aspect_ratio=decrease,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
 
                 const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "${filter}" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -b:v 512k "${outputPath}"`;
-
                 await runFFmpeg(cmdConvert);
-
                 if (!fs.existsSync(outputPath)) throw new Error('output tidak ada');
 
                 const stickerBuffer = fs.readFileSync(outputPath);
@@ -292,20 +344,15 @@ async function startBot() {
                 await sendError(from, cmd);
                 return;
             }
-
             const inputPath = path.join(__dirname, 'tmp_' + Date.now() + '.mp4');
             const outputPath = path.join(__dirname, 'gif_' + Date.now() + '.gif');
-
             try {
                 const buffer = await downloadMedia(msg, quoted, from);
                 if (!buffer || buffer.length < 100) throw new Error('buffer kosong');
-
                 fs.writeFileSync(inputPath, buffer);
 
                 const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "fps=${config.gif.fps},scale=${config.gif.width}:-1:flags=lanczos" -loop 0 "${outputPath}"`;
-
                 await runFFmpeg(cmdConvert);
-
                 if (!fs.existsSync(outputPath)) throw new Error('output tidak ada');
 
                 const gifBuffer = fs.readFileSync(outputPath);
@@ -332,7 +379,6 @@ async function startBot() {
             try {
                 const buffer = await downloadMedia(msg, quoted, from);
                 if (!buffer || buffer.length < 100) throw new Error('buffer kosong');
-
                 if (mediaInfo.type === 'video') {
                     await sock.sendMessage(from, { video: buffer });
                 } else {
@@ -350,13 +396,11 @@ async function startBot() {
                 await sendError(from, cmd);
                 return;
             }
-
             let memeText = fullCmd.slice(cmd.length).trim();
             if (!memeText) {
                 await sendError(from, cmd);
                 return;
             }
-
             memeText = memeText.replace(/\\n/g, '\n');
 
             const inputPath = path.join(__dirname, 'tmp_' + Date.now() + '.jpg');
@@ -366,17 +410,14 @@ async function startBot() {
             try {
                 const buffer = await downloadMedia(msg, quoted, from);
                 if (!buffer || buffer.length < 100) throw new Error('buffer kosong');
-
                 fs.writeFileSync(inputPath, buffer);
                 fs.writeFileSync(tmpText, memeText, 'utf8');
 
                 const fontFile = config.smeme.fontFile.replace(/\\/g, '/').replace(/:/g, '\\:');
                 let success = false;
-
                 for (const fsPx of config.smeme.fontSizeSteps) {
                     const borderW = Math.max(config.smeme.borderWidth, Math.round(fsPx / 14));
                     const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "drawtext=fontfile='${fontFile}':textfile='${tmpText.replace(/\\/g, '/')}':fontcolor=${config.smeme.fontColor}:fontsize=${fsPx}:borderw=${borderW}:bordercolor=${config.smeme.borderColor}:x=(w-text_w)/2:y=h-text_h-${config.smeme.marginBottom}:line_spacing=${config.smeme.lineSpacing}" "${outputPath}"`;
-
                     try {
                         await runFFmpeg(cmdConvert);
                         success = true;
@@ -385,18 +426,14 @@ async function startBot() {
                         success = false;
                     }
                 }
-
                 try { fs.unlinkSync(tmpText); } catch (e) {}
-
                 if (!success) {
                     await sendError(from, cmd);
                     try { fs.unlinkSync(inputPath); } catch (e) {}
                     return;
                 }
-
                 const memeBuffer = fs.readFileSync(outputPath);
                 await sock.sendMessage(from, { image: memeBuffer });
-
                 if (config.autoDeleteTemp) {
                     try { fs.unlinkSync(inputPath); } catch (e) {}
                     try { fs.unlinkSync(outputPath); } catch (e) {}
