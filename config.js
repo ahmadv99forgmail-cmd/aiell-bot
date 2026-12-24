@@ -6,10 +6,10 @@ module.exports = {
     welcomeImage: 'assets/welcome.jpg',
 
     menuText:
-        '-- Menu Aiell Bot --\n' +
+        '꧁⎝ 𓆩༺✧  Menu Aiell Bot  ✧༻𓆪 ⎠꧂\n' +
         '- .sticker / .s\n' +
         '- .gif\n' +
-        '- .rvo [reply foto sekali lihat nanti di convert sama akun yang punya bot]\n' +
+        '- .rvo [Reply foto sekali liat]\n' +
         '- .smeme [kirim/reply foto + teks, pakai \\n buat enter]\n' +
         '      \u24D2 Copyright By Aiell Bot \u00A9\n' +
         '>  [Fitur nya baru sedikit soal nya masih ngumpulin API]',
