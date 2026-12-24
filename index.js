@@ -63,9 +63,9 @@ function runFFmpeg(cmd) {
     });
 }
 
-async function getProfilePicBuffer(participant) {
+async function getProfilePicBuffer(jid) {
     try {
-        const url = await sock.profilePictureUrl(participant, 'image');
+        const url = await sock.profilePictureUrl(jid, 'image');
         if (!url) return null;
         const res = await fetch(url);
         if (!res.ok) return null;
@@ -76,14 +76,8 @@ async function getProfilePicBuffer(participant) {
     }
 }
 
-async function makeWelcomeImage(participant, ppBuffer) {
-    const basePath = fs.existsSync(WELCOME_IMAGE) ? WELCOME_IMAGE : MENU_IMAGE;
-    if (!fs.existsSync(basePath)) return null;
-
-    const outPath = path.join(__dirname, 'welcome_out_' + Date.now() + '.jpg');
-    const baseBuffer = fs.readFileSync(basePath);
-
-    const props = await new Promise((resolve, reject) => {
+function getImageSize(basePath) {
+    return new Promise((resolve, reject) => {
         const cmd = `ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "${basePath}"`;
         exec(cmd, (err, stdout) => {
             if (err) reject(err);
@@ -93,17 +87,83 @@ async function makeWelcomeImage(participant, ppBuffer) {
             }
         });
     });
+}
+
+async function makeWelcomeComposite(basePath, jid, phoneNumber) {
+    if (!fs.existsSync(basePath)) return null;
+
+    const outPath = path.join(__dirname, 'welcome_out_' + Date.now() + '.jpg');
+    const baseBuffer = fs.readFileSync(basePath);
+    const ppBuffer = await getProfilePicBuffer(jid);
+
+    const props = await getImageSize(basePath);
+    const w = props.width;
+    const h = props.height;
+
+    const welcomeText = 'Welcome @' + phoneNumber;
+    const textFilePath = path.join(__dirname, 'wtxt_' + Date.now() + '.txt');
+    fs.writeFileSync(textFilePath, welcomeText, 'utf8');
+
+    const fontSize = Math.max(18, Math.round(w * 0.045));
+    const borderW = Math.max(2, Math.round(fontSize / 12));
+    const textY = Math.round(h * 0.64);
+    const textX = Math.round(w * 0.04);
+
+    const fontFile = config.smeme.fontFile.replace(/\\/g, '/').replace(/:/g, '\\:');
 
     if (!ppBuffer) {
-        fs.writeFileSync(outPath, baseBuffer);
+        const cmdConvert = `ffmpeg -y -i "${basePath}" -vf "drawtext=fontfile='${fontFile}':textfile='${textFilePath.replace(/\\/g, '/')}':fontcolor=white:fontsize=${fontSize}:borderw=${borderW}:bordercolor=black:x=${textX}:y=${textY}" -frames:v 1 "${outPath}"`;
+        try {
+            await runFFmpeg(cmdConvert);
+        } catch (e) {
+            fs.writeFileSync(outPath, baseBuffer);
+        }
+        try { fs.unlinkSync(textFilePath); } catch (e) {}
         return outPath;
     }
 
     const ppPath = path.join(__dirname, 'pp_' + Date.now() + '.jpg');
     fs.writeFileSync(ppPath, ppBuffer);
 
+    const circleSize = Math.round(w * 0.22);
+    const cx = Math.round(w * 0.115);
+    const cy = Math.round(h * 0.32);
+
+    const x = cx - Math.round(circleSize / 2);
+    const y = cy - Math.round(circleSize / 2);
+
+    const cmdConvert = `ffmpeg -y -i "${basePath}" -i "${ppPath}" -filter_complex "[1:v]scale=${circleSize}:${circleSize}:force_original_aspect_ratio=increase,crop=${circleSize}:${circleSize},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(hypot(X-${circleSize/2},Y-${circleSize/2}),${circleSize/2}),255,0)'[pp];[0:v][pp]overlay=${x}:${y}[bg];[bg]drawtext=fontfile='${fontFile}':textfile='${textFilePath.replace(/\\/g, '/')}':fontcolor=white:fontsize=${fontSize}:borderw=${borderW}:bordercolor=black:x=${textX}:y=${textY}" -frames:v 1 "${outPath}"`;
+
+    try {
+        await runFFmpeg(cmdConvert);
+    } catch (e) {
+        fs.writeFileSync(outPath, baseBuffer);
+    }
+
+    try { fs.unlinkSync(ppPath); } catch (e) {}
+    try { fs.unlinkSync(textFilePath); } catch (e) {}
+
+    return outPath;
+}
+
+async function makeMenuComposite(basePath, jid) {
+    if (!fs.existsSync(basePath)) return null;
+
+    const outPath = path.join(__dirname, 'menu_out_' + Date.now() + '.jpg');
+    const baseBuffer = fs.readFileSync(basePath);
+    const ppBuffer = await getProfilePicBuffer(jid);
+
+    if (!ppBuffer) {
+        fs.writeFileSync(outPath, baseBuffer);
+        return outPath;
+    }
+
+    const props = await getImageSize(basePath);
     const w = props.width;
     const h = props.height;
+
+    const ppPath = path.join(__dirname, 'pp_' + Date.now() + '.jpg');
+    fs.writeFileSync(ppPath, ppBuffer);
 
     const circleSize = Math.round(w * 0.22);
     const cx = Math.round(w * 0.115);
@@ -114,7 +174,11 @@ async function makeWelcomeImage(participant, ppBuffer) {
 
     const cmdConvert = `ffmpeg -y -i "${basePath}" -i "${ppPath}" -filter_complex "[1:v]scale=${circleSize}:${circleSize}:force_original_aspect_ratio=increase,crop=${circleSize}:${circleSize},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(hypot(X-${circleSize/2},Y-${circleSize/2}),${circleSize/2}),255,0)'[pp];[0:v][pp]overlay=${x}:${y}" -frames:v 1 "${outPath}"`;
 
-    await runFFmpeg(cmdConvert);
+    try {
+        await runFFmpeg(cmdConvert);
+    } catch (e) {
+        fs.writeFileSync(outPath, baseBuffer);
+    }
 
     try { fs.unlinkSync(ppPath); } catch (e) {}
 
@@ -221,8 +285,8 @@ async function startBot() {
             const caption = config.welcome.text.replace('{number}', num);
 
             try {
-                const ppBuffer = await getProfilePicBuffer(participant);
-                const welcomePath = await makeWelcomeImage(participant, ppBuffer);
+                const basePath = fs.existsSync(WELCOME_IMAGE) ? WELCOME_IMAGE : MENU_IMAGE;
+                const welcomePath = await makeWelcomeComposite(basePath, participant, num);
 
                 if (welcomePath && fs.existsSync(welcomePath)) {
                     await sock.sendMessage(id, {
@@ -275,7 +339,16 @@ async function startBot() {
 
         if (cmd === 'menu') {
             try {
-                if (fs.existsSync(MENU_IMAGE)) {
+                const compositePath = await makeMenuComposite(MENU_IMAGE, sender);
+                if (compositePath && fs.existsSync(compositePath)) {
+                    await sock.sendMessage(from, {
+                        image: fs.readFileSync(compositePath),
+                        caption: config.menuText
+                    });
+                    if (config.autoDeleteTemp) {
+                        try { fs.unlinkSync(compositePath); } catch (e) {}
+                    }
+                } else if (fs.existsSync(MENU_IMAGE)) {
                     await sock.sendMessage(from, {
                         image: fs.readFileSync(MENU_IMAGE),
                         caption: config.menuText
