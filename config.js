@@ -14,7 +14,7 @@ module.exports = {
         '      \u24D2 Copyright By Aiell Bot \u00A9\n' +
         '>  [Fitur nya baru sedikit soal nya masih ngumpulin API]',
 
-       sticker: {
+          sticker: {
         size: 512,
         quality: 80
     },
