@@ -43,9 +43,7 @@ if (process.stdin.isTTY) {
 }
 
 async function turnOffBot() {
-    if (!botActive && !sock) {
-        return;
-    }
+    if (!botActive && !sock) return;
 
     botActive = false;
     pairingRequested = false;
@@ -463,10 +461,10 @@ async function startBot() {
                 if (!buffer || buffer.length < 100) throw new Error('buffer kosong');
                 fs.writeFileSync(inputPath, buffer);
 
-                const s = config.sticker.size;
+                const s = config.sticker.size || 512;
                 const filter = isVideo
-                    ? `scale=${s}:${s}:force_original_aspect_ratio=decrease,fps=15,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
-                    : `scale=${s}:${s}:force_original_aspect_ratio=decrease,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+                    ? `scale=${s}:${s}:force_original_aspect_ratio=decrease,fps=15,format=rgba,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=black`
+                    : `scale=${s}:${s}:force_original_aspect_ratio=decrease,format=rgba,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=black`;
 
                 const cmdConvert = `ffmpeg -y -i "${inputPath}" -vf "${filter}" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -b:v 512k "${outputPath}"`;
                 await runFFmpeg(cmdConvert);
